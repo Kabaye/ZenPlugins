@@ -1,6 +1,7 @@
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
+import { createDanglingLink } from './helpers/danglingLink'
 
 interface Plugin {
   family: string
@@ -63,7 +64,7 @@ test('[model] discovery reports broken links, invalid formats and misplaced prof
         fs.writeFileSync(path.join(directory, `ZenmoneyManifest.${extension}`), 'export const manifest = {}')
       }
       const file = path.join(directory, 'merchantFormats.ts')
-      if (name === 'broken') fs.symlinkSync('missing.ts', file)
+      if (name === 'broken') createDanglingLink(file)
       else fs.writeFileSync(file, `export const merchantFormats: string[] = ['${name === 'invalid' ? 'mc{2,30}' : 'mc'}']`)
     }
     const errors = profileErrors(discoverPlugins(root))

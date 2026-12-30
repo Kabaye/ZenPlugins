@@ -4,6 +4,7 @@ import path from 'path'
 import vm from 'vm'
 import type { FetchReceipt, ParseReceiptCode } from '../../src/types/receiptFetcher'
 import assets from './fixtures/bundle/assets'
+import { createDanglingLink } from './helpers/danglingLink'
 
 interface PluginPaths {
   name: string
@@ -423,7 +424,7 @@ test.each([
   fs.writeFileSync(path.join(directory, 'index.js'), 'export function main () {}')
   const profile = path.join(directory, 'merchantFormats.ts')
   if (source === null) {
-    fs.symlinkSync('missing.ts', profile)
+    createDanglingLink(profile)
     await expect(build(directory, 'xml')).rejects.toThrow('merchantFormats.ts')
   } else {
     fs.writeFileSync(profile, source)
@@ -439,7 +440,7 @@ test.each(['file', 'dangling symlink'])('[model] module builds reject merchantFo
   fs.writeFileSync(path.join(directory, 'index.ts'), 'export async function fetchReceipt () {}')
   const profile = path.join(directory, 'merchantFormats.ts')
   if (kind === 'file') fs.writeFileSync(profile, "export const merchantFormats = ['m c']")
-  else fs.symlinkSync('missing.ts', profile)
+  else createDanglingLink(profile)
   await expect(build(directory, 'ts')).rejects.toThrow('merchantFormats.ts is only supported for bank plugins')
 })
 
