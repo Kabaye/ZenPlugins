@@ -24,11 +24,20 @@ const ACCOUNT_FIELD = {
   state: 'c9'
 }
 
-// Колонки грида на странице карт. Банк держит там остаток с учётом
-// авторизованных, но ещё не проведённых операций и неснижаемого остатка
+// Card grid columns. c5 is 'Not diminishing balance' (non-reducible card deposit),
+// c6 is 'Balance' (account balance minus c5 and pending holds),
+// c10 is 'State' ('Active', 'Closed', etc.).
 const CARD_FIELD = {
   accountNumber: 'c4',
-  balance: 'c6'
+  minBalance: 'c5',
+  balance: 'c6',
+  status: 'c10'
+}
+
+interface CardBalanceInfo {
+  available: number
+  minBalance: number
+  isActive: boolean
 }
 
 // Записи лежат в объекте w2ui как javascript, а не json: ключи без кавычек,
@@ -40,7 +49,7 @@ export function parseGridRecords (html: string): Array<Record<string, string>> {
   }
   const end = html.indexOf(']', start)
   const records: Array<Record<string, string>> = []
-  for (const block of html.slice(start, end < 0 ? undefined : end).matchAll(/\{[^{}]*\}/g)) {
+  for (const block of html.slice(start, end < 0 ? undefined : end).matchAll(/\{(?:[^{}]|\{[^{}]*\})*\}/g)) {
     const record: Record<string, string> = {}
     for (const field of block[0].matchAll(/(\w+)\s*:\s*'([^']*)'/g)) {
       record[field[1]] = field[2]
@@ -59,28 +68,67 @@ export function convertAccounts (html: string, cardsHtml = ''): ConvertResult[] 
     .map(record => convertAccount(record, cardBalances))
 }
 
-// Остаток по счёту и остаток по карте расходятся на две величины: банк держит
-// неснижаемый остаток (в гриде карт это своя колонка) и уже учитывает
-// авторизации, которых в выписке нет — она отдаёт только проведённое
-function parseCardBalances (cardsHtml: string): Record<string, number> {
-  const balances: Record<string, number> = {}
+// Account balance and card balance differ by two amounts: the bank holds a
+// constant non-reducible minimum balance (c5) and pending card authorizations
+// (reflected in c6, absent from settled statements).
+function parseCardBalances (cardsHtml: string): Record<string, CardBalanceInfo> {
+  const balances: Record<string, CardBalanceInfo> = {}
   for (const card of parseGridRecords(cardsHtml)) {
     const accountNumber = card[CARD_FIELD.accountNumber] ?? ''
     const balance = (card[CARD_FIELD.balance] ?? '').trim()
-    // Карта без остатка (закрытая, перевыпущенная) не должна ронять всю
-    // синхронизацию: доступные средства просто останутся неизвестными
-    if (accountNumber !== '' && balance !== '' && !(accountNumber in balances)) {
-      balances[accountNumber] = parseDecimal(balance)
+    // Closed or reissued cards come with an empty balance and must not break sync
+    if (accountNumber === '' || balance === '') {
+      continue
+    }
+    const status = (card[CARD_FIELD.status] ?? '').trim().toLowerCase()
+    if (status === 'closed') {
+      continue
+    }
+    const isActive = status === 'active'
+    const existing = balances[accountNumber]
+    if (existing != null && (existing.isActive || !isActive)) {
+      continue
+    }
+    balances[accountNumber] = {
+      available: parseDecimal(balance),
+      minBalance: parseOptionalMinBalance(card[CARD_FIELD.minBalance]),
+      isActive
     }
   }
   return balances
 }
 
-function convertAccount (record: Record<string, string>, cardBalances: Record<string, number>): ConvertResult {
+const POSITIVE_DECIMAL = /^(?:\d+|\d{1,3}(?:[,\s]\d{3})+)(?:\.\d+)?$/
+
+function parseOptionalMinBalance (value?: string): number {
+  const trimmed = (value ?? '').trim()
+  if (trimmed === '') {
+    return 0
+  }
+  if (!POSITIVE_DECIMAL.test(trimmed)) {
+    throw new Error('Unexpected card minimum balance format')
+  }
+  const parsed = Number(trimmed.replace(/[\s,]/g, ''))
+  if (!Number.isFinite(parsed)) {
+    throw new Error('Unexpected card minimum balance format')
+  }
+  return parsed
+}
+
+function convertAccount (record: Record<string, string>, cardBalances: Record<string, CardBalanceInfo>): ConvertResult {
   const accountNumber = record[ACCOUNT_FIELD.number]
   const instrument = record[ACCOUNT_FIELD.currency] ?? ''
   const card = record[ACCOUNT_FIELD.card] ?? ''
   const cardNumber = parseCardNumber(card)
+  const cardBalance = cardBalances[accountNumber]
+  const accountBalance = parseDecimal(record[ACCOUNT_FIELD.balance])
+  const minBalance = cardBalance?.minBalance ?? 0
+  // Subtract only the constant non-reducible card deposit (c5) from the account
+  // balance: it keeps statement totals aligned without hold-driven drift, while
+  // matching the spendable balance shown in the bank app when no holds are pending.
+  const balance = minBalance !== 0
+    ? Math.round((accountBalance - minBalance) * 100) / 100
+    : accountBalance
 
   return {
     accountNumber,
@@ -90,11 +138,8 @@ function convertAccount (record: Record<string, string>, cardBalances: Record<st
       type: card !== '' ? AccountType.ccard : AccountType.checking,
       title: getTitle(card, accountNumber, instrument),
       instrument: parseInstrument(instrument),
-      // В balance идёт остаток счёта: только он сходится с суммой операций из
-      // выписки, а разницу ZenMoney иначе припишет корректировкой. Доступные
-      // средства банк считает по карте — их человек и видит в приложении
-      balance: parseDecimal(record[ACCOUNT_FIELD.balance]),
-      available: cardBalances[accountNumber],
+      balance,
+      available: cardBalance?.available,
       syncIds: cardNumber != null ? [accountNumber, cardNumber] : [accountNumber]
     }
   }
@@ -149,9 +194,9 @@ const RATE_TOLERANCE = 0.02
 // в остальных описание операции приходит в национальной кодировке
 const ENGLISH_SHEET = 'Account ENG'
 
-// Перевод между своими счетами банк подписывает «своего счёта» в транслите:
-// 'POPOLNENIE SVOEGO ScETA 22300100000001'
-const OWN_TRANSFER = /\bSVOEGO\b/i
+// Own-account transfers are marked with transliterated 'SVOEGO' or a currency exchange order:
+// 'POPOLNENIE SVOEGO ScETA 22300100000001', 'Order for currency purchase - ARTSAKHBANK CJSC'
+const OWN_TRANSFER = /\b(?:SVOEGO|Order for currency (?:purchase|selling))\b/i
 
 export function parseStatement (file: ArrayBuffer): unknown[][] {
   let workbook: XLSX.WorkBook
@@ -197,6 +242,7 @@ function convertTransaction (row: unknown[], account: AccountOrCard): ExtendedTr
   const details = cell(row, STATEMENT_COLUMN.details) ?? ''
   const invoice = parseInvoice(row, account.instrument, sum)
   const transferAmount = invoice ?? { instrument: account.instrument, sum }
+  const transferKind = OWN_TRANSFER.exec(details)?.[0].toUpperCase()
 
   return {
     // Банк прямо пишет, что непроведённых операций в выписке нет
@@ -215,12 +261,13 @@ function convertTransaction (row: unknown[], account: AccountOrCard): ExtendedTr
     }],
     merchant: parseMerchant(details),
     comment: parseComment(details),
-    // Ключ склейки вешаем только на строки, которые банк сам назвал переводом
-    // между своими счетами. Без этого условия любая пара «покупка на 100 и
-    // приход на 100 в тот же день по разным счетам» слиплась бы в один перевод:
-    // своего номера операции в выписке нет. Так же поступают apelsin-uz и bgpb
-    ...OWN_TRANSFER.test(details) && {
-      groupKeys: [`${localDay(date)}_${transferAmount.instrument}_${Math.abs(transferAmount.sum).toString()}`]
+    // Attach a merge key only to rows explicitly marked as an own-account transfer
+    // or currency exchange order. Without this guard any same-day purchase and income
+    // of the same amount across accounts would merge into a transfer, as statements
+    // have no transaction ID. Include transferKind so same-day purchase and selling
+    // orders for the same amount do not merge with each other.
+    ...transferKind != null && {
+      groupKeys: [`${transferKind}_${localDay(date)}_${transferAmount.instrument}_${Math.abs(transferAmount.sum).toString()}`]
     }
   }
 }

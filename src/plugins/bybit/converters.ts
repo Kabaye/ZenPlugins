@@ -1,10 +1,11 @@
 import { InvalidPreferencesError } from '../../errors'
 import { AccountOrCard, AccountType, Merchant, Transaction } from '../../types/zenmoney'
-import { CardTransaction, CoinBalance, EarnTransfer, ExternalTransfer, FlexibleEarnPosition, InternalTransfer, UnifiedWallet } from './models'
+import { CardTransaction, CoinBalance, EarnTransfer, ExternalTransfer, FlexibleEarnPosition, InternalTransfer, OnChainEarnPosition, UnifiedWallet } from './models'
 
 export const BYBIT_UNIFIED_ACCOUNT_ID = 'bybit_unified'
 export const BYBIT_FUNDING_ACCOUNT_ID = 'bybit_funding'
 export const BYBIT_FLEXIBLE_EARN_ACCOUNT_ID = 'bybit_flexible_earn'
+export const BYBIT_ON_CHAIN_EARN_ACCOUNT_ID = 'bybit_on_chain_earn'
 export const DEFAULT_TRANSFER_ASSETS = new Set(['USDT', 'USDC', 'FDUSD', 'TUSD', 'USD'])
 
 // Use USDT as the shared crypto accounting unit. Bybit reports Unified and USD
@@ -93,25 +94,47 @@ export function createFundingAccount (
   }
 }
 
+function sumEarnPositionsInUsdt (
+  product: string,
+  positions: Array<{ coin: string, amount: number }>,
+  usdtPrices: Map<string, number>
+): number {
+  return positions.reduce((sum, position) => {
+    const price = usdtPrices.get(position.coin.toUpperCase())
+    if (price == null || !Number.isFinite(price) || price <= 0) {
+      throw new Error(`Bybit ${product} asset has no USDT valuation: ${position.coin}`)
+    }
+    return sum + position.amount * price
+  }, 0)
+}
+
 export function createFlexibleEarnAccount (
   positions: FlexibleEarnPosition[],
   usdtPrices: Map<string, number>
 ): AccountOrCard {
-  const balance = positions.reduce((sum, position) => {
-    const price = usdtPrices.get(position.coin.toUpperCase())
-    if (price == null || !Number.isFinite(price) || price <= 0) {
-      throw new Error(`Bybit Flexible Earn asset has no USDT valuation: ${position.coin}`)
-    }
-    return sum + position.amount * price
-  }, 0)
   return {
     id: BYBIT_FLEXIBLE_EARN_ACCOUNT_ID,
     type: AccountType.investment,
     title: 'Bybit Flexible Earn',
     instrument: 'USDT',
-    balance,
+    balance: sumEarnPositionsInUsdt('Flexible Earn', positions, usdtPrices),
     savings: true,
     syncIds: [BYBIT_FLEXIBLE_EARN_ACCOUNT_ID]
+  }
+}
+
+export function createOnChainEarnAccount (
+  positions: OnChainEarnPosition[],
+  usdtPrices: Map<string, number>
+): AccountOrCard {
+  return {
+    id: BYBIT_ON_CHAIN_EARN_ACCOUNT_ID,
+    type: AccountType.investment,
+    title: 'Bybit On-Chain Earn',
+    instrument: 'USDT',
+    balance: sumEarnPositionsInUsdt('On-Chain Earn', positions, usdtPrices),
+    savings: true,
+    syncIds: [BYBIT_ON_CHAIN_EARN_ACCOUNT_ID]
   }
 }
 
@@ -228,7 +251,8 @@ export function convertInternalTransfers (transfers: InternalTransfer[], assets:
   })
 }
 
-export function convertEarnTransfers (
+function convertEarnOrders (
+  earn: { accountId: string, idPrefix: string, product: string },
   transfers: EarnTransfer[],
   source: 'funding' | 'unified',
   assets: Set<string>
@@ -240,13 +264,29 @@ export function convertEarnTransfers (
       hold: false,
       date: item.date,
       movements: [
-        { id: `bybit_earn_${item.id}_source`, account: { id: sourceId }, invoice: null, sum: stake ? -item.amount : item.amount, fee: 0 },
-        { id: `bybit_earn_${item.id}_earn`, account: { id: BYBIT_FLEXIBLE_EARN_ACCOUNT_ID }, invoice: null, sum: stake ? item.amount : -item.amount, fee: 0 }
+        { id: `${earn.idPrefix}_${item.id}_source`, account: { id: sourceId }, invoice: null, sum: stake ? -item.amount : item.amount, fee: 0 },
+        { id: `${earn.idPrefix}_${item.id}_earn`, account: { id: earn.accountId }, invoice: null, sum: stake ? item.amount : -item.amount, fee: 0 }
       ],
       merchant: null,
-      comment: `Bybit Flexible Earn ${item.type.toLowerCase()}: ${item.amount} ${item.coin}`
+      comment: `Bybit ${earn.product} ${item.type.toLowerCase()}: ${item.amount} ${item.coin}`
     }
   })
+}
+
+export function convertEarnTransfers (
+  transfers: EarnTransfer[],
+  source: 'funding' | 'unified',
+  assets: Set<string>
+): Transaction[] {
+  return convertEarnOrders({ accountId: BYBIT_FLEXIBLE_EARN_ACCOUNT_ID, idPrefix: 'bybit_earn', product: 'Flexible Earn' }, transfers, source, assets)
+}
+
+export function convertOnChainEarnTransfers (
+  transfers: EarnTransfer[],
+  source: 'funding' | 'unified',
+  assets: Set<string>
+): Transaction[] {
+  return convertEarnOrders({ accountId: BYBIT_ON_CHAIN_EARN_ACCOUNT_ID, idPrefix: 'bybit_on_chain_earn', product: 'On-Chain Earn' }, transfers, source, assets)
 }
 
 export function convertTransaction (
@@ -266,7 +306,7 @@ export function convertTransaction (
   }
 
   const accountCurrency = account.instrument.toUpperCase()
-  const transactionCurrency = entry.paidCurrency.toUpperCase()
+  const paidCurrency = entry.paidCurrency.trim().toUpperCase()
   const totalAmount = Math.abs(entry.basicAmount)
   const feeAmount = Math.min(totalAmount, Math.abs(entry.totalFees))
   // Only spending converts crypto to fiat. A refund returns fiat that Bybit
@@ -277,10 +317,11 @@ export function convertTransaction (
   // 7.619999999999999, which ZenMoney would store verbatim.
   const totalFee = roundToCents(feeAmount + conversionFee)
   const sum = sign * roundToCents(totalAmount - feeAmount)
-  const sameCurrency = transactionCurrency === accountCurrency || entry.paidAmount === 0
-  const invoice = sameCurrency
-    ? null
-    : { sum: sign * Math.abs(entry.paidAmount), instrument: transactionCurrency }
+  // paidAmount can be nonzero without a currency. transactionCurrency describes
+  // the settlement amount and cannot identify the merchant's currency.
+  const invoice = paidCurrency !== '' && paidCurrency !== accountCurrency && entry.paidAmount !== 0
+    ? { sum: sign * Math.abs(entry.paidAmount), instrument: paidCurrency }
+    : null
 
   const hold = entry.tradeStatus === '0' || entry.side === '1'
 

@@ -1,9 +1,10 @@
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
+import ts from 'typescript'
 
 interface Selection {
-  family: 'plugins' | 'receiptFetchers'
+  family: 'plugins' | 'receiptFetchers' | 'documentParsers' | 'statementParsers'
   name: string
   directory: string
 }
@@ -40,6 +41,25 @@ beforeEach(() => {
 })
 afterEach(() => { fs.rmSync(root, { recursive: true, force: true }) })
 
+// ts-standard enables JavaScript in the TypeScript project even for files ignored by ESLint.
+test('[model] the lint project includes source files without loading generated bundles', () => {
+  for (const name of ['tsconfig.json', 'tsconfig.eslint.json']) {
+    fs.copyFileSync(path.resolve(__dirname, '../..', name), path.join(root, name))
+  }
+  for (const directory of ['scripts', 'build/bank-only', 'dist/bank-only']) {
+    fs.mkdirSync(path.join(root, directory), { recursive: true })
+    fs.writeFileSync(path.join(root, directory, 'index.js'), '')
+  }
+  const config = ts.readJsonConfigFile(path.join(root, 'tsconfig.eslint.json'), ts.sys.readFile)
+  const project = ts.parseJsonSourceFileConfigFileContent(config, ts.sys, root, { allowJs: true })
+  expect(project.errors).toEqual([])
+  const files = project.fileNames.map(file => path.relative(root, file))
+  expect(files).toContain(path.join('scripts', 'index.js'))
+  expect(files).toContain(path.join('src/receiptFetchers/receipt-ts-ru', 'ZenmoneyManifest.ts'))
+  expect(files).not.toContain(path.join('build/bank-only', 'index.js'))
+  expect(files).not.toContain(path.join('dist/bank-only', 'index.js'))
+})
+
 // Synthetic directories model CLI selection; no upstream provider data is involved.
 test('[model] unique names select plugins of either family without a namespace', () => {
   expect(resolvePluginSelection('bank-only', root)).toEqual({ family: 'plugins', name: 'bank-only', directory: path.join(root, 'src/plugins/bank-only') })
@@ -66,6 +86,27 @@ test('[model] lint and test arguments expand exact plugin names without parsing 
     '--testNamePattern=bank-only', '--', path.join(root, 'src/receiptFetchers/receipt-ru') + '/'
   ])
   expect(expandPluginArguments(['src/receiptFetchers/receipt-ru', 'bank.*', '--listTests'], root)).toEqual(['src/receiptFetchers/receipt-ru', 'bank.*', '--listTests'])
+})
+
+// A bank's scrape plugin and its statement parser have independent, literal CLI names.
+test('[model] adding a statement parser preserves the original bank selector', () => {
+  const directory = path.join(root, 'src/statementParsers/statement-bank-only')
+  fs.mkdirSync(directory, { recursive: true })
+  fs.writeFileSync(path.join(directory, 'ZenmoneyManifest.ts'), '')
+  expect(resolvePluginSelection('bank-only', root)?.family).toBe('plugins')
+  expect(resolvePluginSelection('statement-bank-only', root)).toEqual({ name: 'statement-bank-only', family: 'statementParsers', directory })
+  fs.rmSync(path.join(root, 'src/plugins/bank-only'), { recursive: true })
+  expect(resolvePluginSelection('bank-only', root)).toBeNull()
+})
+
+test.each([
+  ['statementParsers', 'example-kz', 'ZenmoneyManifest.ts'],
+  ['plugins', 'statement-example-kz', 'ZenmoneyManifest.xml']
+])('[model] discovery rejects the wrong prefix for %s/%s', (family, name, file) => {
+  const directory = path.join(root, 'src', family, name)
+  fs.mkdirSync(directory, { recursive: true })
+  fs.writeFileSync(path.join(directory, file), '')
+  expect(() => discoverPlugins(root)).toThrow('statement- prefix')
 })
 
 // Build dispatch uses the same webpack configuration for every plugin family.

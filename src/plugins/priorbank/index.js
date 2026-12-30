@@ -52,12 +52,15 @@ export async function scrape ({ preferences, fromDate, toDate }) {
   }
   const [apiAccounts, apiAccountDetails] = responses.map((x) => x.body.result)
   const accounts = convertAccounts(apiAccounts, apiAccountDetails)
-  const apiAccountsWithoutDuplicates = chooseDistinctCards(apiAccounts)
+  const apiAccountsWithoutDuplicates = chooseDistinctCards(apiAccounts, apiAccountDetails)
   const transactions = convertTransactions({
     apiAccountsWithoutDuplicates,
     apiAccountDetails,
     accounts
     // includeDateTimeInComment: preferences.includeDateTimeInComment
+  }).filter(transaction => {
+    console.assert(!Number.isNaN(transaction.date.getTime()), 'Invalid transaction date')
+    return (fromDate == null || transaction.date >= fromDate) && (toDate == null || transaction.date <= toDate)
   })
 
   return {

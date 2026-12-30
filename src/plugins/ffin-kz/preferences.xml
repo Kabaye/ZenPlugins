@@ -2,12 +2,28 @@
 <PreferenceScreen>
     <EditTextPreference
         key="startDate"
-        title="С какой даты загружать операции"
-        dialogTitle="С какой даты загружать операции"
+        title="Дата начала истории"
+        dialogTitle="Дата начала истории"
+        dialogMessage="При импорте загружается весь период выбранной PDF-выписки."
         positiveButtonText="ОК"
         negativeButtonText="Отмена"
         inputType="date"
         summary="|гггг-мм-дд|{@s}"
         obligatory="true">
     </EditTextPreference>
+    <CheckBoxPreference
+        key="shouldScrapeCashbacks"
+        obligatory="false"
+        title="Загружать категории кэшбэка"
+        checked="true"
+        summaryOn="Помогает выбрать карту с более выгодным кэшбэком перед оплатой"
+        summaryOff="Помогает выбрать карту с более выгодным кэшбэком перед оплатой"
+    />
+    <CheckBoxPreference
+        key="reconfigureCashbacks"
+        title="Повторно настроить кэшбеки"
+        checked="false"
+        summaryOn="Запрашивать настройки кэшбека после импорта карточной выписки. После изменения выключите флажок."
+        summaryOff="Без флажка настройки запрашиваются один раз в месяц. После изменения выключите флажок."
+    />
 </PreferenceScreen>

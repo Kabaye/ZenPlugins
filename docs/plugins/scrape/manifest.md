@@ -37,6 +37,10 @@ The entrypoint module exports `scrape` or `main`, never both. The loader adapts 
 
 The shared webpack build writes `build/<source-name>/index.js`, a generated `ZenmoneyManifest.xml` and, when present, an unchanged `preferences.xml`. The generated XML preserves author metadata. The bundle exposes the `main` interface; it does not expose the source `scrape` function.
 
-Local debugging follows the same file conventions. A missing `preferences.xml` means an empty settings form; errors reading an existing file remain failures. Settings required by an operation, including the scrape adapter's [start date](preferences.md#scrape-history-start-date), still need to be supplied.
+Local debugging follows the same file conventions. A missing `preferences.xml` means an empty settings form. Errors reading an existing file remain failures. Settings required by an operation, including the scrape adapter's [start date](preferences.md#scrape-history-start-date), still need to be supplied.
 
 Validate identifier/path consistency, the entrypoint, optional settings, explicit interaction policy, user-facing language, and the target production build. Keep local credentials and Bootloader overrides out of the manifest.
+
+### Merchant formats
+
+Only `scrape` plugins support `merchantFormats.ts`. Place it beside `ZenmoneyManifest.xml`. The build writes the ordered array to `merchantFormats.json` in the package root. Do not import the file from the entrypoint or list it in the XML. See [MERCHANT-004](quality/merchants.md#merchant-004-describe-known-fulltitle-layouts) for when to include the file, syntax and examples.

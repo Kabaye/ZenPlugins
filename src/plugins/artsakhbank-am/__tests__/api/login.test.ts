@@ -1,5 +1,5 @@
-import { InvalidLoginOrPasswordError, InvalidOtpCodeError, TemporaryError, UserInteractionError } from '../../../../errors'
-import { Preferences } from '../../models'
+import { InvalidLoginOrPasswordError, InvalidOtpCodeError, InvalidPreferencesError, TemporaryError, UserInteractionError } from '../../../../errors'
+import { OTP_CHANNEL, Preferences } from '../../models'
 import { AUTO_SUBMIT_PAGE } from '../../__fixtures__/autoSubmitPage'
 import { LOGIN_PAGE } from '../../__fixtures__/loginPage'
 import { MAIN_PAGE } from '../../__fixtures__/mainPage'
@@ -141,6 +141,32 @@ describe('вход', () => {
     expect(error).toEqual(expect.objectContaining({ message: expect.stringContaining('Wrong login or password') }))
   })
 
+  // Observed on online.artsakhbank.am/login.php (2026-12-13, sanitized): bank
+  // returns client-side setform() with $('#login').w2tag('login is empty') and
+  // renders the actual OTP channel rejection inside <span class="logintext">.
+  it('reports unavailable OTP channel from logintext on login rejection despite static w2tag validation', async () => {
+    const otpUnavailablePage = `<script language="javascript">
+      function setform(){
+        var l = document.getElementById("login").value;
+        var p = document.getElementById("password").value;
+        if (l == ''){ $('#login').w2tag('login is empty'); }
+        if (p == ''){ $('#password').w2tag('password is empty'); }
+      }
+    </script>
+    <div class="loginDiv1">
+      <span class="logintext">
+        (Send Method not available)Er 12
+      </span>
+      ${LOGIN_PAGE}
+    </div>`
+    respondWith(LOGIN_PAGE, LOGIN_PAGE, otpUnavailablePage)
+
+    await expect(login(preferences, false)).rejects.toMatchObject({
+      constructor: InvalidPreferencesError,
+      message: expect.stringMatching(/способ получения одноразового кода/i)
+    })
+  })
+
   // Браузер проходит эту страницу сам; без ручного повтора мы бы остановились
   // на промежуточной странице и никогда не дошли до данных
   it('идёт по промежуточной странице на main.php её же полями', async () => {
@@ -275,6 +301,22 @@ describe('подтверждение входа кодом', () => {
     readLine.mockResolvedValueOnce('000000')
 
     await expect(login(preferences, false)).rejects.toBeInstanceOf(InvalidOtpCodeError)
+  })
+
+  it.each([
+    [OTP_CHANNEL.email, 'Введите код, который Арцахбанк прислал на почту'],
+    [OTP_CHANNEL.sms, 'Введите код, который Арцахбанк прислал в СМС'],
+    [undefined, 'Введите код, который Арцахбанк прислал в СМС']
+  ])('prompts matching OTP channel %s', async (otpChannel, expectedPrompt) => {
+    respondWithSignIn(PIN_PAGE, CONTENT_PAGE, CONTENT_PAGE)
+    readLine.mockResolvedValueOnce('123456')
+
+    await login({ login: 'user', password: 'secret', otpChannel }, false)
+
+    expect(readLine).toHaveBeenCalledWith(
+      expectedPrompt,
+      expect.objectContaining({ inputType: 'number' })
+    )
   })
 })
 

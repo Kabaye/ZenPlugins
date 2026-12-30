@@ -80,6 +80,41 @@ function loadArtifact (directory: string): {
   return { context: context as ReturnType<typeof loadArtifact>['context'], events, logs, zenmoney }
 }
 
+test('[model] the built MNS receipt lookup can evaluate its callback in an isolated WebView', async () => {
+  // The native host evaluates the callback source in a separate JavaScript realm.
+  const directory = path.resolve(__dirname, '../../src/receiptFetchers/mns-by')
+  const { context, zenmoney } = loadArtifact(await build(directory, 'ts'))
+  const origin = 'https://ch.info-center.by/'
+  const presentationError = new Error('WebView presentation failed')
+  let report!: (result: unknown) => void
+  const view = {
+    get navigationPolicy () { return null },
+    set navigationPolicy (_value: unknown) {},
+    on () {},
+    off () {},
+    async exposeFunction (_name: string, callback: typeof report) { report = callback },
+    async addInitScript () {},
+    async goto () { report({ ready: true }) },
+    async url () { return origin },
+    async evaluate (fn: (waitMs: number) => boolean, waitMs: number) {
+      return vm.runInNewContext(`(${fn.toString()})(waitMs)`, {
+        waitMs,
+        document: { querySelector: () => null },
+        window: {}
+      }) as boolean
+    },
+    async show () { throw presentationError },
+    async isClosed () { return false },
+    async close () {}
+  }
+  Object.assign(zenmoney, { WebView: jest.fn(() => view) })
+  await expect(context.fetchReceipt({
+    code: { format: 'qr', value: 'SyntheticReceipt00000000' },
+    isInBackground: false,
+    transactionDate: '2000-01-01'
+  })).rejects.toBe(presentationError)
+})
+
 // Synthetic plugins model the shared build and host lifecycle, without provider data.
 test('[model] receipt operation traces preserve names, values and errors through the host logging path', async () => {
   const directory = path.join(temporary, 'fixture-ru')
@@ -337,6 +372,84 @@ test('[model] XML builds discover optional settings and remove stale artifacts w
     const { context } = loadArtifact(output)
     await expect((context.main as () => Promise<string>)()).resolves.toBe('legacy main')
   }
+})
+
+// The ordered profile is a build artifact, never part of the client manifest or runtime.
+test('[model] cached XML builds pick up merchant format additions, edits and removal', async () => {
+  const directory = path.join(temporary, 'fixture-bank')
+  const cache = path.join(temporary, 'cache')
+  fs.mkdirSync(directory)
+  fs.writeFileSync(path.join(directory, 'ZenmoneyManifest.xml'), '<provider><id>fixture-bank</id><company>42</company></provider>')
+  fs.writeFileSync(path.join(directory, 'index.js'), 'export function main () {}')
+  const source = path.join(directory, 'merchantFormats.ts')
+  const output = await build(directory, 'xml', cache)
+  const profile = path.join(output, 'merchantFormats.json')
+  const script = fs.readFileSync(path.join(output, 'index.js'))
+  const xml = fs.readFileSync(path.join(output, 'ZenmoneyManifest.xml'), 'utf8')
+  expect(fs.existsSync(profile)).toBe(false)
+
+  for (const formats of [['c{3,13}mCC', 'm c{3,13} CCC'], ['m c', 'c{3,13}mCC']]) {
+    fs.writeFileSync(source, `export const merchantFormats: string[] = ${JSON.stringify(formats)}`)
+    await build(directory, 'xml', cache)
+    expect(JSON.parse(fs.readFileSync(profile, 'utf8'))).toEqual(formats)
+    expect(fs.readFileSync(path.join(output, 'index.js')).equals(script)).toBe(true)
+    expect(fs.readFileSync(path.join(output, 'ZenmoneyManifest.xml'), 'utf8')).toBe(xml)
+  }
+  fs.unlinkSync(source)
+  await build(directory, 'xml', cache)
+  expect(fs.readdirSync(output).sort()).toEqual(['ZenmoneyManifest.xml', 'index.js'])
+})
+
+// A bank profile requires a valid export, format and company.
+test.each([
+  { problem: 'a dangling symlink', source: null },
+  { problem: 'a missing named export', source: "export default ['m c']" },
+  { problem: 'a non-array export', source: "export const merchantFormats = 'm c'" },
+  {
+    problem: 'an invalid city width',
+    source: "export const merchantFormats = ['mc{1,1000}']",
+    error: /3 <= min <= max <= 30/
+  },
+  {
+    problem: 'an invalid company',
+    source: "export const merchantFormats = ['m c']",
+    company: '<company>42abc</company>',
+    error: /42abc/
+  }
+])('[model] XML builds reject merchantFormats.ts with $problem', async ({ source, company = '<company>42</company>', error }) => {
+  const directory = path.join(temporary, 'fixture-bank')
+  fs.mkdirSync(directory)
+  fs.writeFileSync(path.join(directory, 'ZenmoneyManifest.xml'), `<provider><id>fixture-bank</id>${company}</provider>`)
+  fs.writeFileSync(path.join(directory, 'index.js'), 'export function main () {}')
+  const profile = path.join(directory, 'merchantFormats.ts')
+  if (source === null) {
+    fs.symlinkSync('missing.ts', profile)
+    await expect(build(directory, 'xml')).rejects.toThrow('merchantFormats.ts')
+  } else {
+    fs.writeFileSync(profile, source)
+    await expect(build(directory, 'xml')).rejects.toThrow(error ?? /merchantFormats/)
+  }
+})
+
+// A misplaced profile must not disappear silently from a non-bank package.
+test.each(['file', 'dangling symlink'])('[model] module builds reject merchantFormats.ts as a %s', async kind => {
+  const directory = path.join(temporary, 'fixture-ru')
+  fs.mkdirSync(directory)
+  fs.writeFileSync(path.join(directory, 'ZenmoneyManifest.ts'), "export const manifest = { id: 'fixture-ru', countryCodes: [], capabilities: { fetchReceipt: {} } }")
+  fs.writeFileSync(path.join(directory, 'index.ts'), 'export async function fetchReceipt () {}')
+  const profile = path.join(directory, 'merchantFormats.ts')
+  if (kind === 'file') fs.writeFileSync(profile, "export const merchantFormats = ['m c']")
+  else fs.symlinkSync('missing.ts', profile)
+  await expect(build(directory, 'ts')).rejects.toThrow('merchantFormats.ts is only supported for bank plugins')
+})
+
+// A legacy XML ID can differ from its source directory and still occupy a catalog ID.
+test('[model] a scrape manifest cannot publish a reserved statement parser ID', async () => {
+  const directory = path.join(temporary, 'fixture-bank')
+  fs.mkdirSync(directory)
+  fs.writeFileSync(path.join(directory, 'ZenmoneyManifest.xml'), '<provider><id>statement-example-kz</id></provider>')
+  fs.writeFileSync(path.join(directory, 'index.js'), 'export function main () {}')
+  await expect(build(directory, 'xml')).rejects.toThrow('statement- prefix is reserved')
 })
 
 test.each(['version', 'build', 'modular', 'files'])('[model] XML source manifests reject generated field %s', async field => {

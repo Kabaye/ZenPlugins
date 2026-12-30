@@ -1,7 +1,7 @@
-import { TemporaryError, InvalidLoginOrPasswordError } from '../../errors'
+import { TemporaryError } from '../../errors'
 import { fetchJson, FetchOptions, FetchResponse } from '../../common/network'
 import { generateRandomString } from '../../common/utils'
-import { getOptString } from '../../types/get'
+import get, { getOptBoolean, getOptNumber, getOptString } from '../../types/get'
 import {
   AuthInitiateResponse,
   InitiateAddBindedDeviceResponse,
@@ -46,7 +46,19 @@ async function fetchGraphQL (session: Session, body: object, language: LanguageT
     body,
     sanitizeRequestLog: { headers: { Authorization: true } }
   }
-  return await fetchApi(graphqlPath, fetchOptions)
+  const response = await fetchApi(graphqlPath, fetchOptions)
+  const errorName = getOptString(response.body, 'error_name')
+  const retryAfter = getOptNumber(response.body, 'retry_after')
+  if (response.status === 504 && errorName === 'origin_gateway_timeout' && getOptBoolean(response.body, 'retryable') === true &&
+      retryAfter !== undefined && Number.isSafeInteger(retryAfter) && retryAfter > 0) {
+    throw new TemporaryError(`Credo Bank took too long to respond. Retry in at least ${retryAfter} seconds.`)
+  }
+  const data = get(response.body, 'data')
+  const errors = get(response.body, 'errors')
+  console.assert(response.status === 200 && data != null && typeof data === 'object' && !Array.isArray(data) &&
+    (errors === undefined || (Array.isArray(errors) && errors.length === 0)),
+  'Unexpected Credo GraphQL response', { status: response.status, errorName })
+  return response
 }
 
 export async function fetchAllAccounts (session: Session): Promise<CredoAccount[]> {
@@ -224,9 +236,14 @@ export async function authInitiate ({ login, password }: Preferences): Promise<A
     body: payload,
     sanitizeRequestLog: { body: { username: true, password: true } }
   })
-  if (response.status !== 200) {
-    throw new InvalidLoginOrPasswordError('Invalid username or password!')
-  }
+  const operationId = getOptString(response.body, 'data.operationId')
+  console.assert(response.status === 200 && operationId !== undefined && operationId.length > 0 &&
+    getOptBoolean(response.body, 'data.requires2FA') !== undefined,
+  'Unexpected Credo authentication initiation response', {
+    status: response.status,
+    errorCode: getOptString(response.body, 'errorCode'),
+    state: getOptString(response.body, 'state')
+  })
   const result = response.body as AuthInitiateResponse
   return result
 }

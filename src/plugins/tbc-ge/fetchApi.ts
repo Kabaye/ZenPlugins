@@ -1,7 +1,7 @@
 import { fetch, FetchOptions, FetchResponse } from '../../common/network'
 import { isArray } from 'lodash'
 import get, { getBoolean, getNumber, getOptString, getString } from '../../types/get'
-import { InvalidLoginOrPasswordError, TemporaryUnavailableError } from '../../errors'
+import { InvalidLoginOrPasswordError, InvalidOtpCodeError, TemporaryUnavailableError } from '../../errors'
 import {
   APP_VERSION,
   AuthV2,
@@ -121,6 +121,13 @@ export async function fetchLoginByPasscodeV2 (auth: AuthV2, deviceInfo: DeviceIn
   }
   const loginResponse = response.body as LoginResponse
   loginResponse.cookies = getCookies(response)
+  // TBC rejects a saved passcode with 200 `success: false, passcodeDirty: true` and no session cookies.
+  // Without a session every later request gets 401, so report it like a failed passcode login
+  // and let loginV2 log in with the password again.
+  if (!loginResponse.secondPhaseRequired && loginResponse.cookies.length === 0) {
+    console.warn(`Passcode login gave no session (success: ${String(loginResponse.success)}, passcodeDirty: ${String(loginResponse.passcodeDirty)}), logging in with the password`)
+    return null
+  }
   return loginResponse
 }
 
@@ -299,6 +306,16 @@ export async function fetchUnTrustDeviceV2 (deviceData: DeviceData, sessionId: s
     throw new Error(`Error in fetchUnTrustDeviceV2\n${JSON.stringify(confirmResponse.body)}`)
   }
 
+  if (confirmResponse.status >= 500) {
+    // TBC answers 500 SystemError on Unset even for a device that was never trusted
+    // (reproduced with a freshly generated deviceId), so there is nothing to remove.
+    console.warn(`Device removal confirmation failed with status ${confirmResponse.status}, continuing to trust the device`)
+    return false
+  }
+
+  if (!confirmResponse.ok) {
+    throw new Error(`Unexpected device removal confirmation status: ${confirmResponse.status}`)
+  }
   const returnDeviceId = getOptString(confirmResponse.body, 'deviceId')
   return returnDeviceId === deviceData.deviceId
 }
@@ -381,6 +398,9 @@ export async function fetchConfirmTrustedDeviceV2 (authorizationCode: string, or
   }
 
   if (response.status === 400) {
+    if (getOptString(response.body, 'code') === 'WrongCode') {
+      throw new InvalidOtpCodeError('The bank rejected the device confirmation code.')
+    }
     if (get(response.body, 'detail', null) === 'Already trusted') {
       return null
     }
@@ -514,8 +534,9 @@ export async function fetchHistoryV2 (session: SessionV2, fromDate: Date, data: 
       type: '200'
     }
   ]
-  let lastDate = new Date().getTime()
   while (true) {
+    const previousSortColKey: number | null = lastSortColKey
+    const previousBlockedMovementDate: number | null = lastBlockedMovementDate
     const b = {
       coreAccountIds,
       pageSize,
@@ -552,12 +573,6 @@ export async function fetchHistoryV2 (session: SessionV2, fromDate: Date, data: 
       if (transactionByDate.date <= fromDate.getTime()) {
         stop = true
       }
-      if (lastDate === transactionByDate.date) {
-        stop = true
-      }
-      if (lastDate > transactionByDate.date) {
-        lastDate = transactionByDate.date
-      }
       for (const transaction of transactionByDate.transactions) {
         if (transaction.transactionId !== null && transaction.transactionId !== 0) {
           lastSortColKey = transaction.transactionId
@@ -570,6 +585,13 @@ export async function fetchHistoryV2 (session: SessionV2, fromDate: Date, data: 
     }
 
     if (stop) {
+      break
+    }
+    // A day is often split between two pages, so seeing the same date again does not mean
+    // the history has ended. Stop paging only when the cursor did not move, otherwise
+    // the same page would be requested forever.
+    if (lastSortColKey === previousSortColKey && lastBlockedMovementDate === previousBlockedMovementDate) {
+      console.log('TBC history cursor did not advance, stop paging')
       break
     }
   }
