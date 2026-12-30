@@ -1,5 +1,7 @@
 import padLeft from 'pad-left'
-import { getIntervalBetweenDates } from '../../common/momentDateUtils'
+import moment from 'moment'
+
+const bankOffset = '+03:00'
 
 export function convertAccounts (apiAccounts) {
   return convertAccountCard(apiAccounts)
@@ -88,6 +90,16 @@ function convertDeposit (apiAccounts) {
   return accounts
 }
 
+// Use the same calendar as the bank dates. The device offset can change over a loan term.
+function loanTerm (fromDate, toDate) {
+  const start = moment(fromDate).utcOffset(bankOffset)
+  const end = moment(toDate).utcOffset(bankOffset)
+  const months = end.diff(start, 'month', true)
+  if (!Number.isInteger(months)) return { interval: 'day', count: end.diff(start, 'day') }
+  if (months % 12 === 0) return { interval: 'year', count: months / 12 }
+  return { interval: 'month', count: months }
+}
+
 function convertLoan (apiAccounts) {
   if (!apiAccounts.loans) {
     return []
@@ -105,7 +117,7 @@ function convertLoan (apiAccounts) {
     }
     const fromDate = parseDate(apiLoan.openDate)
     const toDate = parseDate(apiLoan.endDate)
-    const { interval, count } = getIntervalBetweenDates(fromDate, toDate)
+    const { interval, count } = loanTerm(fromDate, toDate)
     const account = {
       id: apiLoan.mainAccount,
       type: 'loan',
@@ -403,5 +415,5 @@ function parsePayee (rawTransaction, transaction, invoice, accountsById) {
 
 function parseDate (stringDate) {
   const date = stringDate.match(/(\d{2}).(\d{2}).(\d{4})/)
-  return new Date(`${date[3]}-${padLeft(date[2], 2, '0')}-${padLeft(date[1], 2, '0')}T00:00:00+03:00`)
+  return new Date(`${date[3]}-${padLeft(date[2], 2, '0')}-${padLeft(date[1], 2, '0')}T00:00:00${bankOffset}`)
 }
